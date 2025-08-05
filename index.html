@@ -1,0 +1,648 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<title>Water World: Boats and Sailing</title>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+		<style>
+			body {
+				color: #fff;
+				font-family: Monospace, sans-serif;
+				font-size: 13px;
+				text-align: center;
+				background-color: #000;
+				margin: 0px;
+				overflow: hidden;
+			}
+			#info {
+				position: absolute;
+				top: 10px;
+				width: 100%;
+				z-index: 100;
+			}
+			#hud {
+				position: absolute;
+				bottom: 10px;
+				left: 10px;
+				color: #fff;
+				background-color: rgba(0,0,0,0.5);
+				padding: 10px;
+				border-radius: 5px;
+				text-align: left;
+				font-size: 14px;
+			}
+			a { color: #08f; }
+		</style>
+	</head>
+	<body>
+		<div id="info">
+			Water World: Boats and Sailing<br/>
+			<b>V</b> to Toggle View (ORBIT) | <b>1/2</b> to Switch Boats | <b>W,A,S,D</b> to Move | <b>Mouse</b> to Orbit
+			<div id="loading-status" style="color: #ffc107; margin-top: 5px;">Loading models...</div>
+		</div>
+		<div id="hud">
+			<div>Boat: <span id="boat-type">N/A</span></div>
+			<div>Speed: <span id="boat-speed">0.0</span> knots</div>
+			<div>Wind: <span id="wind-info"></span></div>
+		</div>
+
+		<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+		
+		<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
+		<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+		<script src="https://cdn.jsdelivr.net/npm/lil-gui@0.19/dist/lil-gui.umd.min.js"></script>
+
+
+		<script>
+
+		// --- GAME VARIABLES ---
+		let camera, scene, renderer, controls, directionalLight, water, windArrow, gui;
+		const clock = new THREE.Clock();
+		const loader = new THREE.GLTFLoader();
+		
+		const player = {
+			motorboat: { mesh: null, loaded: false },
+			sailboat: { mesh: null, loaded: false },
+			activeBoatType: null,
+			activeBoatMesh: null,
+			velocity: new THREE.Vector3(),
+			yawVelocity: 0,
+			forwardThrust: 0,
+		};
+
+		const boatPhysics = {
+			motorboat: { maxSpeed: 3.5, acceleration: 2.0, turnSpeed: 1.1 },
+			sailboat:  { maxSpeed: 1.2, acceleration: 1.0, turnSpeed: 0.7 },
+			waterDrag: 0.93,
+			turnDrag: 0.91,
+		};
+		const wind = {
+			direction: new THREE.Vector2(1, 0).normalize(),
+			speed: 15.0, // knots
+		};
+		const keysPressed = {};
+
+		// Camera and GUI settings
+		let cameraMode = 'fpv'; // 'orbit' or 'fpv'
+		const fpvCameraOffset = new THREE.Vector3(0, 2.5, 2.0); // x, y, z offset from boat center
+
+		const terrainChunks = new Map();
+		let lastPlayerChunkX = Infinity;
+		let lastPlayerChunkZ = Infinity;
+		const worldSettings = { waterLevel: 20.0 };
+		const chunkSettings = { size: 80, segments: 80, renderDistance: 5 };
+		const biomeNoise = { scale: 0.005 };
+		const biomeTypes = {
+			plains: { strength: 7, positionFrequency: 0.08, warpStrength: 1.5, noiseIterations: 4 },
+			hills: { strength: 16, positionFrequency: 0.04, warpStrength: 3.0, noiseIterations: 5 },
+			mountains: { strength: 22, positionFrequency: 0.02, warpStrength: 4.0, noiseIterations: 8 }
+		};
+		const riverNoise = { scale: 0.008, warpScale: 2, warpStrength: 5, depth: 15, width: 0.03 };
+
+		// --- SIMPLEX NOISE ---
+		class SimplexNoise {
+			constructor(r) {
+			if (r == undefined) r = Math;
+			this.grad3 = [[1,1,0],[-1,1,0],[1,-1,0],[-1,-1,0],[1,0,1],[-1,0,1],[1,0,-1],[-1,0,-1],[0,1,1],[0,-1,1],[0,1,-1],[-1,-1,-1]];
+			this.p = [];
+			for (let i=0; i<256; i++) { this.p[i] = Math.floor(r.random()*256); }
+			this.perm = [];
+			for(let i=0; i<512; i++) { this.perm[i]=this.p[i & 255]; }
+			this.F2 = 0.5*(Math.sqrt(3.0)-1.0);
+			this.G2 = (3.0-Math.sqrt(3.0))/6.0;
+			}
+			noise(xin, yin) {
+			let n0, n1, n2;
+			let s = (xin+yin)*this.F2;
+			let i = Math.floor(xin+s);
+			let j = Math.floor(yin+s);
+			let t = (i+j)*this.G2;
+			let X0 = i-t;
+			let Y0 = j-t;
+			let x0 = xin-X0;
+			let y0 = yin-Y0;
+			let i1, j1;
+			if(x0>y0) {i1=1; j1=0;} else {i1=0; j1=1;}
+			let x1 = x0 - i1 + this.G2;
+			let y1 = y0 - j1 + this.G2;
+			let x2 = x0 - 1.0 + 2.0 * this.G2;
+			let y2 = y0 - 1.0 + 2.0 * this.G2;
+			let ii = i & 255;
+			let jj = j & 255;
+			let gi0 = this.perm[ii+this.perm[jj]] % 12;
+			let gi1 = this.perm[ii+i1+this.perm[jj+j1]] % 12;
+			let gi2 = this.perm[ii+1+this.perm[jj+1]] % 12;
+			let t0 = 0.5 - x0*x0-y0*y0;
+			if(t0<0) n0 = 0.0; else { t0 *= t0; n0 = t0 * t0 * (this.grad3[gi0][0] * x0 + this.grad3[gi0][1] * y0); }
+			let t1 = 0.5 - x1*x1-y1*y1;
+			if(t1<0) n1 = 0.0; else { t1 *= t1; n1 = t1 * t1 * (this.grad3[gi1][0] * x1 + this.grad3[gi1][1] * y1); }
+			let t2 = 0.5 - x2*x2-y2*y2;
+			if(t2<0) n2 = 0.0; else { t2 *= t2; n2 = t2 * t2 * (this.grad3[gi2][0] * x2 + this.grad3[gi2][1] * y2); }
+			return 70.0 * (n0 + n1 + n2);
+			}
+		}
+
+		const simplex = new SimplexNoise();
+
+		function getBiome(x, z) {
+			const noiseVal = (simplex.noise(x * biomeNoise.scale, z * biomeNoise.scale) + 1) / 2;
+			if (noiseVal < 0.4) return biomeTypes.plains;
+			if (noiseVal < 0.7) return biomeTypes.hills;
+			return biomeTypes.mountains;
+		}
+
+		function getRiverFactor(x, z) {
+			const warpX = x * riverNoise.scale + simplex.noise(x * riverNoise.scale * riverNoise.warpScale, z * riverNoise.scale * riverNoise.warpScale) * riverNoise.warpStrength;
+			const warpZ = z * riverNoise.scale + simplex.noise((x + 200) * riverNoise.scale * riverNoise.warpScale, (z + 200) * riverNoise.scale * riverNoise.warpScale) * riverNoise.warpStrength;
+			const noise = (simplex.noise(warpX, warpZ) + 1) / 2;
+			let river = 1 - Math.abs(noise - 0.5) * 2;
+			river = Math.pow(river, 1/riverNoise.width);
+			return river;
+		}
+
+		function getTerrainElevation(x, z) {
+			const biome = getBiome(x, z);
+			const params = biome;
+			const warpX = x + simplex.noise(x * params.positionFrequency * 0.5, z * params.positionFrequency * 0.5) * params.warpStrength;
+			const warpZ = z + simplex.noise((x + 100) * params.positionFrequency * 0.5, (z + 100) * params.positionFrequency * 0.5) * params.warpStrength;
+			let elevation = 0;
+			let amplitude = 1;
+			let frequency = params.positionFrequency;
+			for (let i = 0; i < params.noiseIterations; i++) {
+				elevation += simplex.noise(warpX * frequency, warpZ * frequency) * amplitude;
+				amplitude *= 0.5;
+				frequency *= 2.0;
+			}
+			elevation = Math.pow(Math.abs(elevation), 1.8) * Math.sign(elevation);
+			elevation *= params.strength;
+			const river = getRiverFactor(x, z);
+			const riverDepth = river * riverNoise.depth * (params.strength / biomeTypes.mountains.strength);
+			elevation -= riverDepth;
+			return elevation;
+		}
+
+		function createTerrainChunk(chunkX, chunkZ) {
+			const size = chunkSettings.size;
+			const segments = chunkSettings.segments;
+			const vertices = [];
+			const colors = [];
+			const indices = [];
+			const colorSand = new THREE.Color('#ffe894');
+			const colorGrass = new THREE.Color('#85d534');
+			const colorRock = new THREE.Color('#9e9a8b');
+			const colorSnow = new THREE.Color('#ffffff');
+			const colorDirt = new THREE.Color('#a46422');
+			
+			for (let j = 0; j <= segments; j++) {
+				for (let i = 0; i <= segments; i++) {
+					const localX = (i / segments - 0.5) * size;
+					const localZ = (j / segments - 0.5) * size;
+					const worldX = localX + chunkX * size;
+					const worldZ = localZ + chunkZ * size;
+					const y = getTerrainElevation(worldX, worldZ);
+					vertices.push(localX, y, localZ);
+					const biome = getBiome(worldX, worldZ);
+					let color;
+					if (y < worldSettings.waterLevel + 1.5) { color = colorSand; }
+					else if (y < 20) { color = biome === biomeTypes.plains ? colorGrass : colorDirt.clone().lerp(colorGrass, 0.5); }
+					else if (y < 40) { color = colorRock; }
+					else { color = colorSnow; }
+					const river = getRiverFactor(worldX, worldZ);
+					if (river > 0.5) { color.multiplyScalar(0.7); }
+					colors.push(color.r, color.g, color.b);
+				}
+			}
+			
+			for (let j = 0; j < segments; j++) {
+				for (let i = 0; i < segments; i++) {
+					const a = i + (segments + 1) * j;
+					const b = i + (segments + 1) * (j + 1);
+					const c = (i + 1) + (segments + 1) * (j + 1);
+					const d = (i + 1) + (segments + 1) * j;
+					indices.push(a, b, d);
+					indices.push(b, c, d);
+				}
+			}
+			
+			const geometry = new THREE.BufferGeometry();
+			geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+			geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+			geometry.setIndex(indices);
+			geometry.computeVertexNormals();
+			const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0.1 });
+			const terrainMesh = new THREE.Mesh(geometry, material);
+			terrainMesh.position.set(chunkX * size, 0, chunkZ * size);
+			terrainMesh.receiveShadow = true;
+			terrainMesh.castShadow = true;
+			return terrainMesh;
+		}
+
+		function updateTerrainChunks() {
+            if (!player.activeBoatMesh) return;
+			const playerChunkX = Math.round(player.activeBoatMesh.position.x / chunkSettings.size);
+			const playerChunkZ = Math.round(player.activeBoatMesh.position.z / chunkSettings.size);
+			if (playerChunkX === lastPlayerChunkX && playerChunkZ === lastPlayerChunkZ) return;
+			lastPlayerChunkX = playerChunkX;
+			lastPlayerChunkZ = playerChunkZ;
+			water.position.x = playerChunkX * chunkSettings.size;
+			water.position.z = playerChunkZ * chunkSettings.size;
+			const rd = chunkSettings.renderDistance;
+			const requiredChunks = new Set();
+			for (let x = playerChunkX - rd; x <= playerChunkX + rd; x++) {
+				for (let z = playerChunkZ - rd; z <= playerChunkZ + rd; z++) {
+					requiredChunks.add(`${x},${z}`);
+				}
+			}
+			for (const key of requiredChunks) {
+				if (!terrainChunks.has(key)) {
+					const [x, z] = key.split(',').map(Number);
+					const chunkMesh = createTerrainChunk(x, z);
+					scene.add(chunkMesh);
+					terrainChunks.set(key, chunkMesh);
+				}
+			}
+			for (const [key, chunkMesh] of terrainChunks.entries()) {
+				if (!requiredChunks.has(key)) {
+					scene.remove(chunkMesh);
+					chunkMesh.geometry.dispose();
+					chunkMesh.material.dispose();
+					terrainChunks.delete(key);
+				}
+			}
+		}
+
+		function regenerateWorld() {
+			console.log("Regenerating world with new settings...");
+			// Dispose and remove all current terrain chunks
+			for (const [key, chunkMesh] of terrainChunks.entries()) {
+				scene.remove(chunkMesh);
+				chunkMesh.geometry.dispose();
+				chunkMesh.material.dispose();
+			}
+			terrainChunks.clear();
+
+			// Reset player chunk position to force a full reload
+			lastPlayerChunkX = Infinity;
+			lastPlayerChunkZ = Infinity;
+
+			// Immediately trigger the chunk update process
+			updateTerrainChunks();
+		}
+
+		// --- BOAT AND PLAYER LOGIC ---
+		function createSimpleBoat(type) {
+			const group = new THREE.Group();
+			
+			if (type === 'motorboat') {
+				// Create a smaller, sleeker motorboat
+				const hullGeometry = new THREE.BoxGeometry(3, 0.8, 7);
+				const hullMaterial = new THREE.MeshStandardMaterial({ color: 0x8B4513, metalness: 0.2, roughness: 0.6 });
+				const hull = new THREE.Mesh(hullGeometry, hullMaterial);
+				hull.position.y = 0.4;
+				group.add(hull);
+				
+				// Smaller cabin
+				const cabinGeometry = new THREE.BoxGeometry(1.8, 1.2, 2.5);
+				const cabinMaterial = new THREE.MeshStandardMaterial({ color: 0xFFFFFF, metalness: 0.1, roughness: 0.8 });
+				const cabin = new THREE.Mesh(cabinGeometry, cabinMaterial);
+				cabin.position.set(0, 1.4, -1.2);
+				group.add(cabin);
+
+			} else if (type === 'sailboat') {
+				// Create a simple sailboat
+				const hullGeometry = new THREE.BoxGeometry(2, 0.8, 6);
+				const hullMaterial = new THREE.MeshStandardMaterial({ color: 0x8B4513 });
+				const hull = new THREE.Mesh(hullGeometry, hullMaterial);
+				hull.position.y = 0.4;
+				group.add(hull);
+				
+				// Mast
+				const mastGeometry = new THREE.CylinderGeometry(0.1, 0.1, 8);
+				const mastMaterial = new THREE.MeshStandardMaterial({ color: 0x654321 });
+				const mast = new THREE.Mesh(mastGeometry, mastMaterial);
+				mast.position.y = 4.4;
+				group.add(mast);
+				
+				// Sail
+				const sailGeometry = new THREE.PlaneGeometry(6, 5);
+				const sailMaterial = new THREE.MeshStandardMaterial({
+					color: 0xFFFACD,
+					side: THREE.DoubleSide,
+					transparent: true,
+					opacity: 0.9
+				});
+				const sail = new THREE.Mesh(sailGeometry, sailMaterial);
+				sail.position.set(2, 5, 0);
+				sail.rotation.y = Math.PI / 2;
+				group.add(sail);
+			}
+			
+			group.traverse(child => {
+				if (child.isMesh) {
+					child.castShadow = true;
+					child.receiveShadow = true;
+				}
+			});
+			
+			return group;
+		}
+
+		function loadModels() {
+			player.motorboat.mesh = createSimpleBoat('motorboat');
+			player.motorboat.mesh.visible = false;
+			scene.add(player.motorboat.mesh);
+			player.motorboat.loaded = true;
+
+			player.sailboat.mesh = createSimpleBoat('sailboat');
+			player.sailboat.mesh.visible = false;
+			scene.add(player.sailboat.mesh);
+			player.sailboat.loaded = true;
+
+			checkAllModelsLoaded();
+		}
+
+		function checkAllModelsLoaded() {
+			if (player.motorboat.loaded && player.sailboat.loaded) {
+				console.log("All boats loaded!");
+				switchBoat('sailboat');
+				document.getElementById('loading-status').style.display = 'none';
+				generateInitialTerrain();
+			}
+		}
+
+		function generateInitialTerrain() {
+			const rd = chunkSettings.renderDistance;
+			for (let x = -rd; x <= rd; x++) {
+				for (let z = -rd; z <= rd; z++) {
+					const key = `${x},${z}`;
+					if (!terrainChunks.has(key)) {
+						const chunkMesh = createTerrainChunk(x, z);
+						scene.add(chunkMesh);
+						terrainChunks.set(key, chunkMesh);
+					}
+				}
+			}
+		}
+
+		function switchBoat(type) {
+			if (!player[type] || !player[type].loaded || player.activeBoatType === type) return;
+
+			if (player.activeBoatMesh) {
+				player.activeBoatMesh.visible = false;
+			}
+			
+			player.velocity.set(0, 0, 0);
+			player.yawVelocity = 0;
+			player.forwardThrust = 0;
+
+			const oldPosition = player.activeBoatMesh ? player.activeBoatMesh.position.clone() : new THREE.Vector3(0, worldSettings.waterLevel, 0);
+			const oldRotation = player.activeBoatMesh ? player.activeBoatMesh.rotation.clone() : new THREE.Euler();
+
+			player.activeBoatType = type;
+			player.activeBoatMesh = player[type].mesh;
+			
+			player.activeBoatMesh.position.copy(oldPosition);
+			player.activeBoatMesh.rotation.copy(oldRotation);
+			player.activeBoatMesh.visible = true;
+			updateHUD();
+		}
+
+		function handlePlayerInput() {
+			if (!player.activeBoatType) return;
+			
+			if (keysPressed['Digit1']) switchBoat('motorboat');
+			if (keysPressed['Digit2']) switchBoat('sailboat');
+			
+			const physics = boatPhysics[player.activeBoatType];
+			let turn = 0;
+			if (keysPressed['KeyA']) turn = 1;
+			if (keysPressed['KeyD']) turn = -1;
+			player.yawVelocity += turn * physics.turnSpeed * 0.005;
+
+			if (player.activeBoatType === 'motorboat') {
+				let thrust = 0;
+				if (keysPressed['KeyW']) thrust = 1;
+				if (keysPressed['KeyS']) thrust = -0.5;
+				player.forwardThrust = thrust;
+			}
+		}
+
+		function updateBoat(deltaTime) {
+			if (!player.activeBoatMesh) return;
+			
+			const physics = boatPhysics[player.activeBoatType];
+			const forwardVector = new THREE.Vector3(0, 0, -1).applyQuaternion(player.activeBoatMesh.quaternion);
+
+			let totalForce = new THREE.Vector3();
+			if (player.activeBoatType === 'motorboat') {
+				const motorForce = forwardVector.clone().multiplyScalar(player.forwardThrust * physics.acceleration);
+				totalForce.add(motorForce);
+			} else if (player.activeBoatType === 'sailboat') {
+				const windVec3 = new THREE.Vector3(wind.direction.x, 0, wind.direction.y);
+				const angleToWind = forwardVector.angleTo(windVec3);
+				const sailEfficiency = (Math.PI - angleToWind) / Math.PI;
+				const liftFactor = Math.sin(angleToWind);
+				const sailForceMagnitude = (sailEfficiency + liftFactor * 0.5) * physics.acceleration * (wind.speed / 15);
+				const sailForce = forwardVector.clone().multiplyScalar(sailForceMagnitude);
+				totalForce.add(sailForce);
+			}
+			player.velocity.add(totalForce.multiplyScalar(deltaTime));
+			
+			const currentSpeed = player.velocity.length();
+			if (currentSpeed > physics.maxSpeed) {
+				player.velocity.multiplyScalar(physics.maxSpeed / currentSpeed);
+			}
+
+			player.velocity.multiplyScalar(boatPhysics.waterDrag);
+			player.yawVelocity *= boatPhysics.turnDrag;
+			player.activeBoatMesh.rotation.y += player.yawVelocity;
+			player.activeBoatMesh.position.add(player.velocity);
+
+			const checkPos = player.activeBoatMesh.position.clone().add(player.velocity);
+			const terrainHeight = getTerrainElevation(checkPos.x, checkPos.z);
+			if (terrainHeight > worldSettings.waterLevel) {
+				player.velocity.multiplyScalar(-0.5); // Bounce off land
+			}
+			
+			const time = clock.getElapsedTime();
+			player.activeBoatMesh.position.y = worldSettings.waterLevel + Math.sin(time * 2) * 0.05;
+			player.activeBoatMesh.rotation.z = player.yawVelocity * 2 + Math.sin(time * 1.5) * 0.02; // Roll
+			player.activeBoatMesh.rotation.x = player.velocity.length() * -0.1 + Math.cos(time * 1.8) * 0.02; // Pitch
+		}
+		
+		function updateHUD() {
+			if (!player.activeBoatType) return;
+			document.getElementById('boat-type').textContent = player.activeBoatType;
+			const speedInKnots = player.velocity.length() * 20;
+			document.getElementById('boat-speed').textContent = speedInKnots.toFixed(1);
+			const windAngle = Math.atan2(wind.direction.y, wind.direction.x) * 180 / Math.PI;
+			document.getElementById('wind-info').textContent = `${wind.speed.toFixed(0)} knots from ${windAngle.toFixed(0)}°`;
+			
+			if (windArrow && player.activeBoatMesh) {
+				windArrow.position.copy(player.activeBoatMesh.position).add(new THREE.Vector3(0, 10, 0));
+				const windQuat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.atan2(wind.direction.x, wind.direction.y));
+				windArrow.setRotationFromQuaternion(windQuat);
+			}
+		}
+		
+		function setupGUI() {
+			gui = new lil.GUI();
+			gui.title("Settings");
+
+			// --- World Settings ---
+			const worldFolder = gui.addFolder('World Settings');
+			worldFolder.add(worldSettings, 'waterLevel', -10.0, 20.0).name('Water Level').onChange(value => {
+				if (water) water.position.y = value;
+			});
+
+			const terrainFolder = worldFolder.addFolder('Terrain Generation');
+			terrainFolder.add(biomeTypes.plains, 'strength', 0, 50).name('Plains Height');
+			terrainFolder.add(biomeTypes.hills, 'strength', 0, 100).name('Hills Height');
+			terrainFolder.add(biomeTypes.mountains, 'strength', 0, 200).name('Mountains Height');
+			terrainFolder.add(riverNoise, 'depth', 0, 50).name('River Depth');
+			terrainFolder.add(riverNoise, 'width', 0.01, 0.2).name('River Profile (low=wide)').step(0.001);
+
+			const actions = { regenerate: () => regenerateWorld() };
+			terrainFolder.add(actions, 'regenerate').name('Apply & Regenerate Terrain');
+			worldFolder.open(); // Open this folder by default
+			
+			// --- Physics Settings ---
+			const physicsFolder = gui.addFolder('Global Physics').close();
+			physicsFolder.add(boatPhysics, 'waterDrag', 0.9, 0.999).name('Water Drag').step(0.001);
+			physicsFolder.add(boatPhysics, 'turnDrag', 0.9, 0.999).name('Turn Drag').step(0.001);
+
+			const motorboatFolder = gui.addFolder('Motorboat');
+			motorboatFolder.add(boatPhysics.motorboat, 'maxSpeed', 0.5, 7.0).name('Max Speed');
+			motorboatFolder.add(boatPhysics.motorboat, 'acceleration', 0.5, 5.0).name('Acceleration');
+			motorboatFolder.add(boatPhysics.motorboat, 'turnSpeed', 0.2, 2.0).name('Turn Speed');
+
+			const sailboatFolder = gui.addFolder('Sailboat');
+			sailboatFolder.add(boatPhysics.sailboat, 'maxSpeed', 0.5, 5.0).name('Max Speed');
+			sailboatFolder.add(boatPhysics.sailboat, 'acceleration', 0.5, 3.0).name('Acceleration');
+			sailboatFolder.add(boatPhysics.sailboat, 'turnSpeed', 0.2, 2.0).name('Turn Speed');
+		}
+
+		// --- MAIN SETUP AND LOOP ---
+		function init() {
+			camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1500);
+			camera.position.set(20, 30, 20);
+			scene = new THREE.Scene();
+			scene.background = new THREE.Color(0x87CEEB);
+			scene.fog = new THREE.Fog(0x87CEEB, 200, 800);
+
+			const hemisphereLight = new THREE.HemisphereLight(0xffffff, 0x444444, 1.5);
+			scene.add(hemisphereLight);
+			directionalLight = new THREE.DirectionalLight(0xffffff, 2.5);
+			directionalLight.castShadow = true;
+			directionalLight.shadow.mapSize.width = 2048;
+			directionalLight.shadow.mapSize.height = 2048;
+			const shadowSize = chunkSettings.size * 1.5;
+			directionalLight.shadow.camera.left = -shadowSize;
+			directionalLight.shadow.camera.right = shadowSize;
+			directionalLight.shadow.camera.top = shadowSize;
+			directionalLight.shadow.camera.bottom = -shadowSize;
+			directionalLight.shadow.camera.near = 0.1;
+			directionalLight.shadow.camera.far = 500;
+			scene.add(directionalLight);
+
+			const waterSize = chunkSettings.size * (chunkSettings.renderDistance * 2 + 1);
+			water = new THREE.Mesh(
+				new THREE.PlaneGeometry(waterSize, waterSize),
+				new THREE.MeshStandardMaterial({ color: 0x2266aa, transparent: true, opacity: 0.8, roughness: 0.1, metalness: 0.6 })
+			);
+			water.rotation.x = -Math.PI / 2;
+			water.position.y = worldSettings.waterLevel;
+			scene.add(water);
+
+			windArrow = new THREE.ArrowHelper(new THREE.Vector3(0,0,1), new THREE.Vector3(0,10,0), 10, 0xffff00);
+			scene.add(windArrow);
+
+			renderer = new THREE.WebGLRenderer({ antialias: true });
+			renderer.setPixelRatio(window.devicePixelRatio);
+			renderer.setSize(window.innerWidth, window.innerHeight);
+			renderer.shadowMap.enabled = true;
+			renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+			document.body.appendChild(renderer.domElement);
+
+			controls = new THREE.OrbitControls(camera, renderer.domElement);
+			controls.maxPolarAngle = Math.PI * 0.6;
+			controls.minDistance = 10;
+			controls.maxDistance = 200;
+			controls.enableDamping = true;
+
+			window.addEventListener('keydown', (e) => {
+				keysPressed[e.code] = true;
+				if (e.code === 'KeyV') {
+					cameraMode = (cameraMode === 'orbit') ? 'fpv' : 'orbit';
+					document.getElementById('info').innerHTML = `Water World: Boats and Sailing<br/>
+					<b>V</b> to Toggle View (${cameraMode.toUpperCase()}) | <b>1/2</b> to Switch Boats | <b>W,A,S,D</b> to Move | <b>Mouse</b> to Orbit`;
+				}
+			});
+			window.addEventListener('keyup', (e) => { keysPressed[e.code] = false; });
+			window.addEventListener('resize', onWindowResize);
+
+			loadModels();
+			setupGUI();
+			animate();
+		}
+
+		function onWindowResize() {
+			camera.aspect = window.innerWidth / window.innerHeight;
+			camera.updateProjectionMatrix();
+			renderer.setSize(window.innerWidth, window.innerHeight);
+		}
+		
+		function updateLighting() {
+			if (!player.activeBoatMesh) return;
+			directionalLight.position.set(
+				player.activeBoatMesh.position.x + 80,
+				player.activeBoatMesh.position.y + 100,
+				player.activeBoatMesh.position.z + 80
+			);
+			directionalLight.target = player.activeBoatMesh;
+		}
+
+		function updateCamera() {
+			if (!player.activeBoatMesh) return;
+
+			if (cameraMode === 'orbit') {
+				controls.enabled = true;
+				controls.target.lerp(player.activeBoatMesh.position, 0.1);
+				controls.update();
+			} else { // FPV mode
+				controls.enabled = false;
+				
+				const desiredPosition = new THREE.Vector3();
+				desiredPosition.copy(fpvCameraOffset);
+				desiredPosition.applyQuaternion(player.activeBoatMesh.quaternion);
+				desiredPosition.add(player.activeBoatMesh.position);
+
+				camera.position.lerp(desiredPosition, 0.1);
+
+				const lookAtPoint = new THREE.Vector3(0, 1.0, -15);
+				lookAtPoint.applyQuaternion(player.activeBoatMesh.quaternion);
+				lookAtPoint.add(player.activeBoatMesh.position);
+
+				camera.lookAt(lookAtPoint);
+			}
+		}
+
+		function animate() {
+			requestAnimationFrame(animate);
+			
+			const deltaTime = Math.min(0.05, clock.getDelta());
+			
+			handlePlayerInput();
+			updateBoat(deltaTime);
+			updateCamera();
+			updateTerrainChunks();
+			updateLighting();
+			updateHUD();
+			
+			renderer.render(scene, camera);
+		}
+
+		init();
+		</script>
+	</body>
+</html>
